@@ -1,7 +1,7 @@
 import { ItemView, WorkspaceLeaf, setIcon, Notice } from 'obsidian';
 import GithubStarsPlugin from './main';
 import { GithubRepository, UserRepoEnhancements, GithubAccount, RepoRenderPerformanceMode, RepoProjectLink } from './types';
-import { EditRepoModal, InvalidEnhancementRecordsModal } from './modal';
+import { BatchTagModal, EditRepoModal, InvalidEnhancementRecordsModal } from './modal';
 import { EmojiUtils } from './emojiUtils';
 import { t } from './i18n';
 import { RepoQueryEngine, RepoQueryDataItem, RepoQueryDataPatch, RepoQueryInput } from './repoQueryEngine';
@@ -130,6 +130,8 @@ export class GithubStarsView extends ItemView {
     showAllTagsBeforeManageMode: boolean | null = null;
     selectedRepos: Set<number> = new Set(); // 选中的仓库ID集合
     isExportMode: boolean = false; // 是否处于导出模式
+    isBatchTagMode: boolean = false; // 是否处于批量标签模式
+    lastSelectionAnchorRepoId: number | null = null; // Shift 连选锚点
     totalStarsNumberEl: HTMLElement | null = null; // star总数显示元素
     invalidDataButtonEl: HTMLButtonElement | null = null;
     isTagManageMode: boolean = false; // 标签管理模式
@@ -789,8 +791,16 @@ export class GithubStarsView extends ItemView {
             repo.owner?.login || '',
             repo.owner?.avatar_url || '',
             this.plugin.settings.enableExport ? '1' : '0',
-            this.isExportMode ? '1' : '0'
+            this.isExportMode ? '1' : '0',
+            this.isBatchTagMode ? '1' : '0'
         ].join('\u0002');
+    }
+
+    /**
+     * 是否处于需要显示复选框的选择模式（导出 / 批量标签）
+     */
+    private isSelectionMode(): boolean {
+        return this.isExportMode || this.isBatchTagMode;
     }
 
     /**
@@ -898,10 +908,7 @@ export class GithubStarsView extends ItemView {
         const cachedSignature = this.repoCardSignatureCache.get(repo.id);
 
         if (cachedCardEl && cachedSignature === nextSignature) {
-            const checkbox = cachedCardEl.querySelector<HTMLInputElement>('.github-stars-repo-checkbox');
-            if (checkbox) {
-                checkbox.checked = this.selectedRepos.has(repo.id);
-            }
+            this.syncSelectionControlOnCard(cachedCardEl, repo.id);
             return cachedCardEl;
         }
 
@@ -1537,6 +1544,17 @@ export class GithubStarsView extends ItemView {
         const target = event.target;
         if (!(target instanceof HTMLElement)) return;
 
+        // 选择控件优先：避免被标题链接 / 项目链接等更高层内容截获点击
+        const selectControlEl = target.closest<HTMLElement>('.github-stars-repo-select-control');
+        if (selectControlEl && this.repoContainer.contains(selectControlEl)) {
+            event.preventDefault();
+            event.stopPropagation();
+            const repoId = this.resolveRepoIdFromActionElement(selectControlEl);
+            if (repoId === null) return;
+            this.handleRepoSelectionInteraction(repoId, event);
+            return;
+        }
+
         const actionEl = target.closest<HTMLElement>('[data-repo-action]');
         if (!actionEl || !this.repoContainer.contains(actionEl)) {
             return;
@@ -1544,6 +1562,16 @@ export class GithubStarsView extends ItemView {
 
         const action = actionEl.dataset.repoAction;
         if (!action) return;
+
+        // 选择模式下忽略被选择控件遮挡区域外的误触前，先拦截选择 action
+        if (action === 'toggle-repo-selection') {
+            event.preventDefault();
+            event.stopPropagation();
+            const repoId = this.resolveRepoIdFromActionElement(actionEl);
+            if (repoId === null) return;
+            this.handleRepoSelectionInteraction(repoId, event);
+            return;
+        }
 
         if (action === 'open-repo') {
             event.preventDefault();
@@ -1619,25 +1647,10 @@ export class GithubStarsView extends ItemView {
     };
 
     /**
-     * 仓库区域事件委托：统一处理卡片内部 change 事件（导出模式复选框）
+     * 仓库区域 change 事件保留挂载点；选择态统一走 click 路径。
      */
-    private handleRepoContainerChange = (event: Event): void => {
-        if (!this.repoContainer) return;
-        const target = event.target;
-        if (!(target instanceof HTMLInputElement)) return;
-        if (!this.repoContainer.contains(target)) return;
-        if (target.dataset.repoAction !== 'toggle-repo-selection') return;
-
-        const repoId = this.resolveRepoIdFromActionElement(target);
-        if (repoId === null) return;
-
-        if (target.checked) {
-            this.selectedRepos.add(repoId);
-        } else {
-            this.selectedRepos.delete(repoId);
-        }
-        this.updateExportConfirmButton();
-        this.updateSelectAllButton();
+    private handleRepoContainerChange = (_event: Event): void => {
+        // no-op: selection is handled by click + handleRepoSelectionInteraction
     };
 
     /**
@@ -3136,18 +3149,11 @@ export class GithubStarsView extends ItemView {
         const repoEl = parent.createEl('div', { cls: 'github-stars-repo' });
         repoEl.setAttribute('data-repo-id', String(repo.id));
 
-        const headerEl = repoEl.createEl('div', { cls: 'github-stars-repo-header' });
-
-        if (this.plugin.settings.enableExport && this.isExportMode) {
-            const checkboxContainer = headerEl.createEl('div', { cls: 'github-stars-repo-checkbox-container' });
-            const checkbox = checkboxContainer.createEl('input', {
-                type: 'checkbox',
-                cls: 'github-stars-repo-checkbox'
-            });
-            checkbox.checked = this.selectedRepos.has(repo.id);
-            checkbox.setAttribute('data-repo-action', 'toggle-repo-selection');
-            checkbox.setAttribute('data-repo-id', String(repo.id));
+        if (this.isSelectionMode()) {
+            this.attachSelectionControl(repoEl, repo.id);
         }
+
+        const headerEl = repoEl.createEl('div', { cls: 'github-stars-repo-header' });
 
         if (repo.owner) {
             const avatarWrapper = headerEl.createDiv('github-stars-repo-avatar-wrapper');
@@ -3426,23 +3432,23 @@ export class GithubStarsView extends ItemView {
             // Update tags display to highlight matching tags (but don't activate them)
             this.requestTagsFilterUpdate();
             
-            // 如果处于导出模式，清除不可见仓库的选择状态
-            if (this.isExportMode) {
+            // 选择模式下，筛选变化时清理不可见仓库的选中状态
+            if (this.isSelectionMode()) {
                 this.clearInvisibleSelections();
             }
-            
+
             this.requestRepositoriesRender();
         });
-        
+
         // 清除按钮功能
         clearButton.addEventListener('click', () => {
             this.searchInput.value = '';
             this.currentFilter = '';
             clearButton.addClass('hidden');
-            
+
             // 更新显示
             this.requestTagsFilterUpdate();
-            if (this.isExportMode) {
+            if (this.isSelectionMode()) {
                 this.clearInvisibleSelections();
             }
             this.requestRepositoriesRender();
@@ -3537,48 +3543,80 @@ export class GithubStarsView extends ItemView {
             this.updatePerformanceToggleButtonState();
         }
 
-        // Export Button - 批量导出按钮（仅在启用导出功能时显示，放在右上角）
-        if (this.plugin.settings.enableExport) {
-            if (this.isExportMode) {
-                // 导出模式下显示全选/反选和确认导出按钮
-                const selectAllButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-select-all-button' });
-                setIcon(selectAllButton, 'check-square');
-                selectAllButton.setAttribute('aria-label', t('common.selectAll'));
-                selectAllButton.setAttribute('title', t('common.selectAll'));
-                selectAllButton.addEventListener('click', () => {
-                    this.toggleSelectAll();
-                });
+        if (this.isBatchTagMode) {
+            const selectAllButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-select-all-button' });
+            setIcon(selectAllButton, 'check-square');
+            selectAllButton.setAttribute('aria-label', t('view.selectAllVisible'));
+            selectAllButton.setAttribute('title', t('view.selectAllVisible'));
+            selectAllButton.addEventListener('click', () => {
+                this.toggleSelectAll();
+            });
 
-                const exportConfirmButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-export-confirm-button' });
-                setIcon(exportConfirmButton, 'download');
-                exportConfirmButton.setAttribute('aria-label', t('view.confirmExport'));
-                exportConfirmButton.setAttribute('title', t('view.exportSelected'));
-                exportConfirmButton.addEventListener('click', () => {
-                    this.exportSelectedRepos().catch(err => console.error('Failed to export selected repos:', err));
-                });
+            const batchTagConfirmButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-batch-tag-confirm-button' });
+            setIcon(batchTagConfirmButton, 'tags');
+            batchTagConfirmButton.setAttribute('aria-label', t('view.batchTagSelected'));
+            batchTagConfirmButton.setAttribute('title', t('view.batchTagSelected'));
+            batchTagConfirmButton.addEventListener('click', () => {
+                this.openBatchTagModal();
+            });
 
-                const cancelButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-cancel-button' });
-                setIcon(cancelButton, 'x');
-                cancelButton.setAttribute('aria-label', t('view.cancelExport'));
-                cancelButton.setAttribute('title', t('view.exitExportMode'));
-                cancelButton.addEventListener('click', () => {
-                    this.exitExportMode();
-                });
+            const cancelButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-cancel-button' });
+            setIcon(cancelButton, 'x');
+            cancelButton.setAttribute('aria-label', t('view.cancelBatchTag'));
+            cancelButton.setAttribute('title', t('view.exitBatchTagMode'));
+            cancelButton.addEventListener('click', () => {
+                this.exitBatchTagMode();
+            });
 
-                // 初始化按钮状态
-                this.updateSelectAllButton();
-                this.updateExportConfirmButton();
-            } else {
-                // 正常模式下显示导出按钮 (如果启用)
-                if (this.plugin.settings.enableExport) {
-                    const exportButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-export-button' });
-                    setIcon(exportButton, 'share');
-                    exportButton.setAttribute('aria-label', t('view.exportMode'));
-                    exportButton.setAttribute('title', t('view.exportMode'));
-                    exportButton.addEventListener('click', () => {
-                        this.enterExportMode();
-                    });
-                }
+            this.updateSelectAllButton();
+            this.updateBatchTagConfirmButton();
+        } else if (this.plugin.settings.enableExport && this.isExportMode) {
+            // 导出模式下显示全选/反选和确认导出按钮
+            const selectAllButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-select-all-button' });
+            setIcon(selectAllButton, 'check-square');
+            selectAllButton.setAttribute('aria-label', t('common.selectAll'));
+            selectAllButton.setAttribute('title', t('common.selectAll'));
+            selectAllButton.addEventListener('click', () => {
+                this.toggleSelectAll();
+            });
+
+            const exportConfirmButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-export-confirm-button' });
+            setIcon(exportConfirmButton, 'download');
+            exportConfirmButton.setAttribute('aria-label', t('view.confirmExport'));
+            exportConfirmButton.setAttribute('title', t('view.exportSelected'));
+            exportConfirmButton.addEventListener('click', () => {
+                this.exportSelectedRepos().catch(err => console.error('Failed to export selected repos:', err));
+            });
+
+            const cancelButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-cancel-button' });
+            setIcon(cancelButton, 'x');
+            cancelButton.setAttribute('aria-label', t('view.cancelExport'));
+            cancelButton.setAttribute('title', t('view.exitExportMode'));
+            cancelButton.addEventListener('click', () => {
+                this.exitExportMode();
+            });
+
+            // 初始化按钮状态
+            this.updateSelectAllButton();
+            this.updateExportConfirmButton();
+        } else if (!this.isSelectionMode()) {
+            const batchTagButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-batch-tag-button' });
+            setIcon(batchTagButton, 'tags');
+            batchTagButton.setAttribute('aria-label', t('view.batchTagMode'));
+            batchTagButton.setAttribute('title', t('view.batchTagMode'));
+            batchTagButton.addEventListener('click', () => {
+                this.enterBatchTagMode();
+            });
+
+            // 正常模式下显示导出按钮 (如果启用)
+            if (this.plugin.settings.enableExport) {
+                const exportButton = rightButtonsContainer.createEl('button', { cls: 'github-stars-export-button' });
+                setIcon(exportButton, 'share');
+                exportButton.setAttribute('aria-label', t('view.exportMode'));
+                exportButton.setAttribute('title', t('view.exportMode'));
+                exportButton.addEventListener('click', () => {
+                    this.enterExportMode();
+                });
             }
         }
     }
@@ -3859,13 +3897,16 @@ export class GithubStarsView extends ItemView {
      * 进入导出模式
      */
     enterExportMode() {
+        this.isBatchTagMode = false;
         this.isExportMode = true;
         this.selectedRepos.clear();
-        
-        // 重新渲染工具栏和仓库列表
-        this.renderView();
-        
-        new Notice('已进入导出模式，请选择要导出的仓库');
+        this.lastSelectionAnchorRepoId = null;
+
+        // 导出模式也走原地注入，避免整页列表闪烁
+        this.refreshToolbarOnly();
+        this.syncSelectionControlsOnCards();
+
+        new Notice(t('notices.enterExportMode'));
     }
 
     /**
@@ -3874,11 +3915,209 @@ export class GithubStarsView extends ItemView {
     exitExportMode() {
         this.isExportMode = false;
         this.selectedRepos.clear();
-        
-        // 重新渲染工具栏和仓库列表
-        this.renderView();
-        
-        new Notice('已退出导出模式');
+        this.lastSelectionAnchorRepoId = null;
+
+        this.refreshToolbarOnly();
+        this.syncSelectionControlsOnCards();
+
+        new Notice(t('notices.exitExportMode'));
+    }
+
+    /**
+     * 进入批量标签模式（不重绘整页列表，仅更新工具栏并原地注入选择框）
+     */
+    enterBatchTagMode() {
+        this.isExportMode = false;
+        this.isBatchTagMode = true;
+        this.selectedRepos.clear();
+        this.lastSelectionAnchorRepoId = null;
+        this.refreshToolbarOnly();
+        this.syncSelectionControlsOnCards();
+        new Notice(t('notices.enterBatchTagMode'));
+    }
+
+    /**
+     * 退出批量标签模式（原地移除选择框，不重绘整页列表）
+     */
+    exitBatchTagMode() {
+        this.isBatchTagMode = false;
+        this.selectedRepos.clear();
+        this.lastSelectionAnchorRepoId = null;
+        this.refreshToolbarOnly();
+        this.syncSelectionControlsOnCards();
+        new Notice(t('notices.exitBatchTagMode'));
+    }
+
+    /**
+     * 仅刷新工具栏，避免触发仓库列表重建
+     */
+    private refreshToolbarOnly(): void {
+        const container = this.containerEl.children[1];
+        if (!container) return;
+        const toolbar = container.querySelector('.github-stars-toolbar');
+        if (!toolbar) return;
+        toolbar.empty();
+        this.createToolbar(toolbar as HTMLElement);
+    }
+
+    /**
+     * 在已渲染卡片上同步选择控件与选中样式（进入/退出选择模式时使用）
+     */
+    private syncSelectionControlsOnCards(): void {
+        this.repoCardElementCache.forEach((cardEl, repoId) => {
+            this.syncSelectionControlOnCard(cardEl, repoId);
+        });
+    }
+
+    /**
+     * 同步单张卡片的圆形选择框
+     */
+    private syncSelectionControlOnCard(cardEl: HTMLElement, repoId: number): void {
+        if (this.isSelectionMode()) {
+            this.attachSelectionControl(cardEl, repoId);
+            return;
+        }
+
+        this.removeSelectionControl(cardEl);
+    }
+
+    /**
+     * 给卡片右上角挂载圆形选择按钮
+     */
+    private attachSelectionControl(cardEl: HTMLElement, repoId: number): void {
+        cardEl.addClass('is-selectable');
+
+        let controlEl = cardEl.querySelector<HTMLButtonElement>('.github-stars-repo-select-control');
+        if (!controlEl) {
+            controlEl = cardEl.createEl('button', {
+                cls: 'github-stars-repo-select-control',
+                attr: {
+                    type: 'button'
+                }
+            });
+            controlEl.createSpan({ cls: 'github-stars-repo-select-mark' });
+        }
+
+        const isSelected = this.selectedRepos.has(repoId);
+        controlEl.setAttribute('data-repo-action', 'toggle-repo-selection');
+        controlEl.setAttribute('data-repo-id', String(repoId));
+        controlEl.setAttribute('aria-label', t('view.batchTagSelected'));
+        controlEl.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+        controlEl.toggleClass('is-checked', isSelected);
+        cardEl.toggleClass('is-selected', isSelected);
+    }
+
+    /**
+     * 移除卡片选择控件
+     */
+    private removeSelectionControl(cardEl: HTMLElement): void {
+        cardEl.removeClass('is-selectable');
+        cardEl.removeClass('is-selected');
+        const controlEl = cardEl.querySelector('.github-stars-repo-select-control');
+        if (controlEl) {
+            controlEl.remove();
+        }
+    }
+
+    /**
+     * 处理仓库选择交互：
+     * - 普通点击：切换多选（加入/取消）
+     * - Shift + 点击：按当前已加载卡片的视觉顺序，精确选中锚点到目标的范围
+     */
+    private handleRepoSelectionInteraction(repoId: number, event: MouseEvent): void {
+        const isRangeSelect = event.shiftKey;
+
+        if (isRangeSelect && this.lastSelectionAnchorRepoId !== null) {
+            this.selectRepoRange(this.lastSelectionAnchorRepoId, repoId);
+            this.syncSelectionControlsOnCards();
+            this.updateSelectionActionButtons();
+            this.updateSelectAllButton();
+            return;
+        }
+
+        // 普通点击直接切换多选，不再要求 Ctrl/Cmd
+        this.toggleRepoSelection(repoId);
+    }
+
+    /**
+     * 获取用于 Shift 连选的仓库顺序。
+     * 优先按当前已加载卡片的视觉位置（上到下、左到右），避免瀑布流布局下按数据序造成多选/漏选。
+     */
+    private getSelectionOrderRepoIds(): number[] {
+        const loadedRepositories = this.getCurrentLoadedRepositories();
+        if (loadedRepositories.length === 0) {
+            return [];
+        }
+
+        const positionedCards: Array<{ id: number; top: number; left: number }> = [];
+        loadedRepositories.forEach((repository) => {
+            const cardEl = this.repoCardElementCache.get(repository.id);
+            if (!cardEl || !this.repoListEl?.contains(cardEl)) {
+                return;
+            }
+
+            const top = Number.parseFloat(cardEl.style.top || '');
+            const left = Number.parseFloat(cardEl.style.left || '');
+            positionedCards.push({
+                id: repository.id,
+                top: Number.isFinite(top) ? top : Number.MAX_SAFE_INTEGER,
+                left: Number.isFinite(left) ? left : Number.MAX_SAFE_INTEGER
+            });
+        });
+
+        if (positionedCards.length === 0) {
+            return loadedRepositories.map((repository) => repository.id);
+        }
+
+        positionedCards.sort((left, right) => {
+            if (left.top !== right.top) {
+                return left.top - right.top;
+            }
+            if (left.left !== right.left) {
+                return left.left - right.left;
+            }
+            return left.id - right.id;
+        });
+
+        return positionedCards.map((item) => item.id);
+    }
+
+    /**
+     * 按视觉顺序选中锚点到目标之间的仓库。
+     * 每次 Shift 连选都会重置为该精确范围，避免缩范围时残留旧选中项。
+     */
+    private selectRepoRange(anchorRepoId: number, targetRepoId: number): void {
+        const orderedRepoIds = this.getSelectionOrderRepoIds();
+        const anchorIndex = orderedRepoIds.indexOf(anchorRepoId);
+        const targetIndex = orderedRepoIds.indexOf(targetRepoId);
+
+        if (anchorIndex < 0 || targetIndex < 0) {
+            // 锚点或目标不在当前已加载卡片中时，退化为只选中目标
+            this.selectedRepos.clear();
+            this.selectedRepos.add(targetRepoId);
+            this.lastSelectionAnchorRepoId = targetRepoId;
+            return;
+        }
+
+        const start = Math.min(anchorIndex, targetIndex);
+        const end = Math.max(anchorIndex, targetIndex);
+        this.selectedRepos.clear();
+        for (let index = start; index <= end; index += 1) {
+            this.selectedRepos.add(orderedRepoIds[index]);
+        }
+    }
+
+    /**
+     * 打开批量标签弹窗
+     */
+    openBatchTagModal() {
+        if (this.selectedRepos.size === 0) {
+            new Notice(t('notices.batchTagSelectFirst'));
+            return;
+        }
+
+        const selectedRepoIds = Array.from(this.selectedRepos);
+        new BatchTagModal(this.app, this.plugin, selectedRepoIds).open();
     }
 
     /**
@@ -3918,8 +4157,40 @@ export class GithubStarsView extends ItemView {
         const confirmButton = toolbar.querySelector('.github-stars-export-confirm-button') as HTMLButtonElement;
         if (confirmButton) {
             const selectedCount = this.selectedRepos.size;
-            confirmButton.textContent = selectedCount > 0 ? `导出 (${selectedCount})` : '导出';
+            confirmButton.textContent = selectedCount > 0
+                ? `${t('view.confirmExport')} (${selectedCount})`
+                : t('view.confirmExport');
             confirmButton.disabled = selectedCount === 0;
+        }
+    }
+
+    /**
+     * 更新批量标签确认按钮状态
+     */
+    updateBatchTagConfirmButton() {
+        const toolbar = this.containerEl.querySelector('.github-stars-toolbar');
+        if (!toolbar) return;
+
+        const confirmButton = toolbar.querySelector('.github-stars-batch-tag-confirm-button') as HTMLButtonElement;
+        if (confirmButton) {
+            const selectedCount = this.selectedRepos.size;
+            confirmButton.textContent = selectedCount > 0
+                ? `${t('view.batchTagSelected')} (${selectedCount})`
+                : t('view.batchTagSelected');
+            confirmButton.disabled = selectedCount === 0;
+        }
+    }
+
+    /**
+     * 更新当前选择模式下的确认按钮
+     */
+    private updateSelectionActionButtons() {
+        if (this.isBatchTagMode) {
+            this.updateBatchTagConfirmButton();
+            return;
+        }
+        if (this.isExportMode) {
+            this.updateExportConfirmButton();
         }
     }
 
@@ -3928,7 +4199,7 @@ export class GithubStarsView extends ItemView {
      */
     async exportSelectedRepos() {
         if (this.selectedRepos.size === 0) {
-            new Notice('请先选择要导出的仓库');
+            new Notice(t('notices.selectReposFirst'));
             return;
         }
 
@@ -3939,7 +4210,7 @@ export class GithubStarsView extends ItemView {
         const confirmButton = this.containerEl.querySelector('.github-stars-export-confirm-button') as HTMLButtonElement;
         if (confirmButton) {
             confirmButton.disabled = true;
-            confirmButton.textContent = '导出中...';
+            confirmButton.textContent = t('view.exporting');
         }
 
         try {
@@ -3949,9 +4220,15 @@ export class GithubStarsView extends ItemView {
             );
 
             if (result.success) {
-                new Notice(`导出完成！成功导出 ${result.exportedCount} 个仓库，跳过 ${result.skippedCount} 个`);
+                new Notice(t('notices.exportSuccess', {
+                    exportedCount: String(result.exportedCount),
+                    skippedCount: String(result.skippedCount)
+                }));
             } else {
-                new Notice(`导出完成，但有错误。成功导出 ${result.exportedCount} 个仓库，失败 ${result.errors.length} 个`);
+                new Notice(t('notices.exportPartialSuccess', {
+                    exportedCount: String(result.exportedCount),
+                    errorCount: String(result.errors.length)
+                }));
                 console.error('导出错误:', result.errors);
             }
 
@@ -3959,12 +4236,12 @@ export class GithubStarsView extends ItemView {
             this.exitExportMode();
         } catch (error) {
             console.error('导出失败:', error);
-            new Notice('导出失败，请查看控制台了解详情');
+            new Notice(t('notices.exportFailed'));
         } finally {
             const confirmBtn = this.containerEl.querySelector('.github-stars-export-confirm-button') as HTMLButtonElement;
             if (confirmBtn) {
                 confirmBtn.disabled = false;
-                confirmBtn.textContent = '导出';
+                confirmBtn.textContent = t('view.confirmExport');
             }
         }
     }
@@ -3978,7 +4255,9 @@ export class GithubStarsView extends ItemView {
         } else {
             this.selectedRepos.add(repoId);
         }
-        this.updateExportConfirmButton();
+        this.lastSelectionAnchorRepoId = repoId;
+        this.syncSelectionControlsOnCards();
+        this.updateSelectionActionButtons();
         this.updateSelectAllButton();
     }
 
@@ -3988,18 +4267,22 @@ export class GithubStarsView extends ItemView {
     toggleSelectAll() {
         const visibleRepos = this.getFilteredRepositories();
         const allSelected = visibleRepos.every(repo => this.selectedRepos.has(repo.id));
-        
+
         if (allSelected) {
             // 取消全选
             visibleRepos.forEach(repo => this.selectedRepos.delete(repo.id));
+            this.lastSelectionAnchorRepoId = null;
         } else {
             // 全选
             visibleRepos.forEach(repo => this.selectedRepos.add(repo.id));
+            this.lastSelectionAnchorRepoId = visibleRepos.length > 0
+                ? visibleRepos[visibleRepos.length - 1].id
+                : null;
         }
-        
-        this.updateExportConfirmButton();
+
+        this.syncSelectionControlsOnCards();
+        this.updateSelectionActionButtons();
         this.updateSelectAllButton();
-        this.requestRepositoriesRender();
     }
 
     /**
@@ -4013,12 +4296,12 @@ export class GithubStarsView extends ItemView {
         if (selectAllButton) {
             const filteredRepos = this.getFilteredRepositories();
             const allSelected = filteredRepos.length > 0 && filteredRepos.every(repo => this.selectedRepos.has(repo.id));
-            
+
             if (allSelected) {
-                selectAllButton.textContent = '取消全选';
+                selectAllButton.textContent = t('view.deselectAllVisible');
                 setIcon(selectAllButton, 'square');
             } else {
-                selectAllButton.textContent = '全选';
+                selectAllButton.textContent = t('view.selectAllVisible');
                 setIcon(selectAllButton, 'check-square');
             }
         }
@@ -4046,9 +4329,10 @@ export class GithubStarsView extends ItemView {
             this.selectedRepos.delete(repoId);
         });
 
-        // 更新按钮状态
+        // 更新按钮状态与卡片选中样式
         if (invisibleSelections.length > 0) {
-            this.updateExportConfirmButton();
+            this.syncSelectionControlsOnCards();
+            this.updateSelectionActionButtons();
             this.updateSelectAllButton();
         }
     }

@@ -15,6 +15,7 @@ import { ExportService } from './exportService';
 import { I18n, t } from './i18n';
 import { GithubStarsCacheService } from './cacheService';
 import { countTagAssociations } from './tagAssociation';
+import { applyBatchTagOperations, type BatchTagApplyResult } from './tagBatch';
 import {
     buildEnhancementRepoSnapshot,
     getOrphanEnhancementRecords,
@@ -747,6 +748,35 @@ export default class GithubStarsPlugin extends Plugin {
         const key = tagName.trim().toLowerCase();
         if (!key) return undefined;
         return this.data.tagColors?.[key];
+    }
+
+    /**
+     * 批量给仓库添加/移除标签。
+     * 只修改 tags，notes / linked_note / project_links 保持不变。
+     */
+    async applyBatchTags(options: {
+        repositoryIds: number[];
+        tagsToAdd?: string[];
+        tagsToRemove?: string[];
+    }): Promise<BatchTagApplyResult> {
+        const repositoriesById = new Map(
+            (this.data.githubRepositories || []).map((repository) => [repository.id, repository])
+        );
+
+        const result = applyBatchTagOperations({
+            userEnhancements: this.data.userEnhancements,
+            repositoryIds: options.repositoryIds,
+            tagsToAdd: options.tagsToAdd,
+            tagsToRemove: options.tagsToRemove,
+            repositoriesById
+        });
+
+        if (result.affectedRepositoryCount > 0) {
+            this.data.userEnhancements = result.userEnhancements;
+            await this.savePluginData();
+        }
+
+        return result;
     }
 
     /**

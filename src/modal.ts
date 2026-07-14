@@ -387,6 +387,120 @@ export class EditRepoModal extends Modal {
 }
 
 /**
+ * 批量设置标签模态框
+ */
+export class BatchTagModal extends Modal {
+    plugin: GithubStarsPlugin;
+    repositoryIds: number[];
+    tagsToAdd: string[] = [];
+    addTagsContainer?: HTMLElement;
+    addTagsInput?: TagChipsInput;
+    applyButton?: HTMLButtonElement;
+
+    constructor(app: App, plugin: GithubStarsPlugin, repositoryIds: number[]) {
+        super(app);
+        this.plugin = plugin;
+        this.repositoryIds = Array.from(new Set(repositoryIds.filter((repoId) => Number.isFinite(repoId))));
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        this.modalEl.addClass('github-stars-batch-tag-modal');
+        contentEl.empty();
+
+        contentEl.createEl('h2', {
+            text: t('modal.batchTagTitle')
+        });
+        contentEl.createEl('p', {
+            text: t('modal.batchTagSummary', { count: String(this.repositoryIds.length) }),
+            cls: 'github-stars-batch-tag-summary'
+        });
+
+        const addSection = contentEl.createDiv('github-stars-batch-tag-section');
+        new Setting(addSection)
+            .setName(t('modal.batchTagAdd'))
+            .setDesc(t('modal.batchTagAddDesc'));
+        this.addTagsContainer = addSection.createDiv('tag-chips-input-wrapper');
+        this.addTagsInput = new TagChipsInput(
+            this.addTagsContainer,
+            [],
+            this.plugin.getAllTags(),
+            (tags: string[]) => {
+                this.tagsToAdd = tags;
+                this.updateApplyButtonState();
+            }
+        );
+
+        const buttonDiv = contentEl.createDiv('edit-repo-buttons');
+        const cancelButton = buttonDiv.createEl('button', { text: t('modal.cancel') });
+        cancelButton.addEventListener('click', () => this.close());
+
+        this.applyButton = buttonDiv.createEl('button', {
+            text: t('modal.batchTagApply'),
+            cls: 'mod-cta'
+        });
+        this.applyButton.disabled = true;
+        this.applyButton.addEventListener('click', () => {
+            void this.applyChanges();
+        });
+    }
+
+    private updateApplyButtonState(): void {
+        if (!this.applyButton) return;
+        this.applyButton.disabled = this.tagsToAdd.length === 0;
+    }
+
+    private async applyChanges(): Promise<void> {
+        if (this.repositoryIds.length === 0) {
+            new Notice(t('notices.batchTagSelectFirst'));
+            return;
+        }
+
+        if (this.tagsToAdd.length === 0) {
+            new Notice(t('notices.batchTagEmpty'));
+            return;
+        }
+
+        if (this.applyButton) {
+            this.applyButton.disabled = true;
+            this.applyButton.textContent = t('modal.batchTagApplying');
+        }
+
+        try {
+            const result = await this.plugin.applyBatchTags({
+                repositoryIds: this.repositoryIds,
+                tagsToAdd: this.tagsToAdd
+            });
+
+            if (result.affectedRepositoryCount === 0) {
+                new Notice(t('notices.batchTagNoChanges'));
+            } else {
+                new Notice(t('notices.batchTagSuccess', {
+                    count: String(result.affectedRepositoryCount)
+                }));
+            }
+
+            this.close();
+        } catch (error) {
+            console.error('Batch tag update failed:', error);
+            new Notice(t('notices.batchTagFailed'));
+            if (this.applyButton) {
+                this.applyButton.disabled = false;
+                this.applyButton.textContent = t('modal.batchTagApply');
+            }
+        }
+    }
+
+    onClose() {
+        if (this.addTagsInput) {
+            this.addTagsInput.destroy();
+            this.addTagsInput = undefined;
+        }
+        this.contentEl.empty();
+    }
+}
+
+/**
  * 笔记选择器模态框
  */
 class NoteSelectorModal extends Modal {
