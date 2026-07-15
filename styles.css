@@ -3030,21 +3030,37 @@
   height: 28px;
   margin: 0;
   padding: 0;
-  border: none;
-  background: transparent;
-  box-shadow: none;
+  border: none !important;
+  border-radius: 50% !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  box-shadow: none !important;
+  outline: none;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
   isolation: isolate;
   pointer-events: auto;
+  /* 覆盖 Obsidian 默认 button 外观，避免 hover 出现圆角方块 */
+  color: inherit;
+  opacity: 1;
+  filter: none;
+  transform: none;
 }
 
 .github-stars-repo-select-control:hover,
 .github-stars-repo-select-control:focus,
+.github-stars-repo-select-control:focus-visible,
 .github-stars-repo-select-control:active {
-  background: transparent;
-  box-shadow: none;
+  border: none !important;
+  border-radius: 50% !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+  filter: none !important;
+  opacity: 1 !important;
+  transform: none !important;
 }
 
 .github-stars-repo-select-mark {
